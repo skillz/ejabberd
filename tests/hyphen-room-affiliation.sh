@@ -1,6 +1,6 @@
 #!/bin/sh
-# Affiliation changes in a room whose name has "-" (per-room affiliations) and in a game room
-# (no "-", global user_affiliation table), against a fork image on a throwaway MySQL 8.
+# Affiliation changes in a room whose name has "-" (per-room affiliations) and in a game room (no "-", global
+# user_affiliation table), and who may request them over muc#admin, against a fork image on a throwaway MySQL 8.
 # usage: tests/hyphen-room-affiliation.sh <image>   (image: a core-only build of this checkout; the root Dockerfile also
 # needs the plugin repos)
 # needs docker and node >= 22 (global WebSocket). Host ports bind to 127.0.0.1 only.
@@ -62,7 +62,7 @@ EOF
 ctl() { docker exec $EJ /opt/chat-service/sbin/ejabberdctl "$@"; }
 sql() { docker exec $DB mysql -uroot -proot -N ejabberd -e "$1" 2>/dev/null; }
 wait_ej() { n=0; until ctl status >/dev/null 2>&1; do n=$((n+1)); [ $n -lt 60 ] || { docker logs $EJ 2>&1 | tail -5; exit 1; }; sleep 2; done; }
-register() { for u in skillz-cas 1001 1002 1003 1004; do ctl register $u chat.skillz.com pw-$u >/dev/null 2>&1 || true; done; }
+register() { for u in skillz-cas $(seq 1001 1016); do ctl register $u chat.skillz.com pw-$u >/dev/null 2>&1 || true; done; }
 FAILS=0
 check() { name=$1; shift; if "$@" >/dev/null 2>&1; then echo "  ok: $name"; else echo "  FAIL: $name"; FAILS=$((FAILS+1)); fi; }
 has() { printf '%s' "$1" | grep -q "$2"; }
@@ -72,11 +72,12 @@ outcast() {
   ctl send_stanza skillz-cas@chat.skillz.com/t "$1@$SVC" \
     "<iq type='set' id='o$1' to='$1@$SVC'><query xmlns='http://jabber.org/protocol/muc#admin'><item jid='$2@chat.skillz.com' affiliation='outcast'><reason>${3:-}</reason></item></query></iq>"
 }
-# join <user> <room>: joins over websocket, prints the self-presence (status 110) affiliation and role, then
-# posts one groupchat and prints post=ok (echoed back) or post=<error condition>.
+# join <user> <room> [items]: joins over websocket, prints the self-presence (status 110) affiliation and role, then
+# posts one groupchat and prints post=ok (echoed back) or post=<error condition>. Given muc#admin <item/>s, it sends
+# them in one iq instead of the groupchat and prints iq=result or iq=<error condition>.
 join() {
-  node - "$1" "$2" <<'EOF'
-const [user, room] = process.argv.slice(2);
+  node - "$@" <<'EOF'
+const [user, room, items] = process.argv.slice(2);
 const ws = new WebSocket('ws://127.0.0.1:15280/websocket', 'xmpp');
 const open = '<open xmlns="urn:ietf:params:xml:ns:xmpp-framing" to="chat.skillz.com" version="1.0"/>';
 let step = 0;
@@ -104,8 +105,15 @@ ws.onmessage = ({ data }) => {
   } else if (step === 4 && data.includes('<presence') && /code=['"]110['"]/.test(data)) {
     const attr = (k) => (data.match(new RegExp(`${k}=['"](\\w+)['"]`)) || [])[1];
     joined = `affiliation=${attr('affiliation')} role=${attr('role')} `;
-    step = 5;
-    ws.send(`<message type="groupchat" id="p" to="${room}@conference.chat.skillz.com"><body>${body}</body></message>`);
+    if (items) {
+      step = 6;
+      ws.send(`<iq type="set" id="a" to="${room}@conference.chat.skillz.com"><query xmlns="http://jabber.org/protocol/muc#admin">${items}</query></iq>`);
+    } else {
+      step = 5;
+      ws.send(`<message type="groupchat" id="p" to="${room}@conference.chat.skillz.com"><body>${body}</body></message>`);
+    }
+  } else if (step === 6 && data.includes('<iq') && /id=['"]a['"]/.test(data)) {
+    done(`  ${user} in ${room}: ${joined}iq=${/type=['"]result['"]/.test(data) ? 'result' : cond(data)}`);
   } else if (step === 5 && data.includes('<message') && /type=['"]error['"]/.test(data)) {
     done(`  ${user} in ${room}: ${joined}post=${cond(data)}`);
   } else if (step === 5 && data.includes('<message') && data.includes(`<body>${body}</body>`)) {
@@ -170,4 +178,39 @@ check "banned 1004 cannot join the hyphen room" has "$P4" 'join=forbidden'
 check "game room per-room list stays empty" [ -z "$(ctl get_room_affiliations 9 $SVC)" ]
 check "game room owner and mute in user_affiliation" [ "$(sql 'select group_concat(nick, affiliation order by nick) from user_affiliation where enabled = 1')" = '1002owner,1003muted' ]
 check "game room self-presence of 1002 is owner" has "$P2" 'affiliation=owner'
+
+item() { printf "<item jid='%s@chat.skillz.com' affiliation='%s'><reason>%s</reason></item>" "$1" "$2" "${3:-}"; }
+# aff <room> <user>: the stored affiliation (and reason); a game room keeps it in user_affiliation.
+aff() {
+  case $1 in
+    *-*) ctl get_room_affiliations "$1" $SVC | awk -F'\t' -v u="$2" '$1 == u { print $3, $4 }' ;;
+    *) sql "select affiliation from user_affiliation where enabled = 1 and nick = '$2'" ;;
+  esac
+}
+# refused <room> <participant> <target>: a plain participant asks for owner of itself and a ban; nothing changes.
+refused() {
+  echo "-- $1: participant $2 asks for owner of itself and a ban of $3"
+  R=$(join "$2" "$1" "$(item "$2" owner)$(item "$3" outcast)"); echo "$R"
+  check "$1: participant request is refused" has "$R" 'role=participant iq=not-allowed'
+  check "$1: participant $2 did not become owner" [ -z "$(aff "$1" "$2")" ]
+  check "$1: $3 was not banned" [ -z "$(aff "$1" "$3")" ]
+}
+# allowed <room> <actor> <mute> <ban> [items]: the actor mutes and bans (and sends any extra items); all are kept.
+allowed() {
+  echo "-- $1: $2 mutes $3, bans $4${5:+, and sends more items}"
+  R=$(join "$2" "$1" "$(item "$3" outcast muted)$(item "$4" outcast)${5:-}"); echo "$R"
+  check "$1: $2 request is accepted" has "$R" 'iq=result'
+  check "$1: $3 is muted" has "$(aff "$1" "$3")" 'muted'
+  check "$1: $4 is banned" has "$(aff "$1" "$4")" '^outcast *$'
+}
+refused 9-room 1005 1006
+allowed 9-room 1001 1008 1009 "$(item 1007 admin)"
+check "9-room: owner 1001 made 1007 admin" has "$(aff 9-room 1007)" '^admin'
+allowed 9-room 1007 1010 1011
+# A game room has no admin: user_affiliation keeps only owner, member, outcast and muted.
+refused 9 1012 1013
+allowed 9 1002 1015 1016
+affs 9-room
+echo "  user_affiliation rows (enabled):"
+sql "select nick, affiliation from user_affiliation where enabled = 1 order by nick" | sed 's/^/    /'
 exit $FAILS
