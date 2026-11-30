@@ -3022,10 +3022,8 @@ can_change_ra(_FAffiliation, _FRole, owner, _TRole,
     true;
 can_change_ra(_FAffiliation, _FRole, _TAffiliation,
 	      _TRole, _RoleorAffiliation, _Value, owner) ->
-    %% Originally, nobody could decrease MUC admin's role/affiliation
-    %% But because we allow users to create MUC rooms (DMs), and they must be owners to do this,
-    %% we must allow decreasing the affiliation of an owner in order to ban/mute users that have created DMs
-    true;
+    %% Nobody can decrease MUC admin's role/affiliation
+    false;
 can_change_ra(_FAffiliation, _FRole, TAffiliation,
 	      _TRole, affiliation, Value, _ServiceAf)
     when TAffiliation == Value ->
@@ -3110,10 +3108,7 @@ can_change_ra(owner, _FRole, owner, _TRole, affiliation,
     check_owner;
 can_change_ra(_FAffiliation, _FRole, _TAffiliation,
 	      _TRole, affiliation, _Value, _ServiceAf) ->
-    % Originally, this returned false
-    % We require this to return true in order to ban users that have created DMs
-    % and are owners of their own room
-    true;
+    false;
 can_change_ra(_FAffiliation, moderator, _TAffiliation,
 	      visitor, role, none, _ServiceAf) ->
     true;
