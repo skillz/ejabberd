@@ -74,10 +74,13 @@ outcast() {
 }
 # join <user> <room> [items]: joins over websocket, prints the self-presence (status 110) affiliation and role, then
 # posts one groupchat and prints post=ok (echoed back) or post=<error condition>. Given muc#admin <item/>s, it sends
-# them in one iq instead of the groupchat and prints iq=result or iq=<error condition>.
+# them in one iq instead of the groupchat and prints iq=result or iq=<error condition>. NICK is the nickname of the
+# join (default: the user). With NEWNICK it asks for that nickname after the join instead, and prints nick=changed or
+# nick=<error condition>.
 join() {
   node - "$@" <<'EOF'
 const [user, room, items] = process.argv.slice(2);
+const { NICK = user, NEWNICK } = process.env;
 const ws = new WebSocket('ws://127.0.0.1:15280/websocket', 'xmpp');
 const open = '<open xmlns="urn:ietf:params:xml:ns:xmpp-framing" to="chat.skillz.com" version="1.0"/>';
 let step = 0;
@@ -99,13 +102,16 @@ ws.onmessage = ({ data }) => {
     ws.send('<iq type="set" id="b"><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind"><resource>t</resource></bind></iq>');
   } else if (step === 3 && /id=['"]b['"]/.test(data)) {
     step = 4;
-    ws.send(`<presence to="${room}@conference.chat.skillz.com/u${user}"><x xmlns="http://jabber.org/protocol/muc"/></presence>`);
+    ws.send(`<presence to="${room}@conference.chat.skillz.com/${NICK}"><x xmlns="http://jabber.org/protocol/muc"/></presence>`);
   } else if (step === 4 && data.includes('<presence') && /type=['"]error['"]/.test(data)) {
     done(`  ${user} in ${room}: join=${cond(data)}`);
   } else if (step === 4 && data.includes('<presence') && /code=['"]110['"]/.test(data)) {
     const attr = (k) => (data.match(new RegExp(`${k}=['"](\\w+)['"]`)) || [])[1];
     joined = `affiliation=${attr('affiliation')} role=${attr('role')} `;
-    if (items) {
+    if (NEWNICK) {
+      step = 7;
+      ws.send(`<presence to="${room}@conference.chat.skillz.com/${NEWNICK}"/>`);
+    } else if (items) {
       step = 6;
       ws.send(`<iq type="set" id="a" to="${room}@conference.chat.skillz.com"><query xmlns="http://jabber.org/protocol/muc#admin">${items}</query></iq>`);
     } else {
@@ -114,6 +120,10 @@ ws.onmessage = ({ data }) => {
     }
   } else if (step === 6 && data.includes('<iq') && /id=['"]a['"]/.test(data)) {
     done(`  ${user} in ${room}: ${joined}iq=${/type=['"]result['"]/.test(data) ? 'result' : cond(data)}`);
+  } else if (step === 7 && data.includes('<presence') && /type=['"]error['"]/.test(data)) {
+    done(`  ${user} in ${room}: ${joined}nick=${cond(data)}`);
+  } else if (step === 7 && data.includes('<presence') && /code=['"]303['"]/.test(data)) {
+    done(`  ${user} in ${room}: ${joined}nick=changed`);
   } else if (step === 5 && data.includes('<message') && /type=['"]error['"]/.test(data)) {
     done(`  ${user} in ${room}: ${joined}post=${cond(data)}`);
   } else if (step === 5 && data.includes('<message') && data.includes(`<body>${body}</body>`)) {
@@ -124,7 +134,7 @@ EOF
 }
 
 docker network create $NET >/dev/null
-docker run -d --name $DB --network $NET -p 127.0.0.1:15306:3306 -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=ejabberd mysql:8.0 >/dev/null
+docker run -d --name $DB --network $NET --tmpfs /var/lib/mysql -p 127.0.0.1:15306:3306 -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=ejabberd mysql:8.0 >/dev/null
 # TCP ping: the image's first-boot init server listens on the socket only.
 until docker exec $DB mysqladmin ping -h 127.0.0.1 -uroot -proot --silent >/dev/null 2>&1; do sleep 2; done
 docker exec -i $DB mysql -uroot -proot ejabberd < "$DIR/sql/mysql.sql" 2>/dev/null
@@ -213,4 +223,18 @@ allowed 9 1002 1015 1016
 affs 9-room
 echo "  user_affiliation rows (enabled):"
 sql "select nick, affiliation from user_affiliation where enabled = 1 order by nick" | sed 's/^/    /'
+
+echo "-- nickname of another account: in the game room 1016 is banned and 1015 is muted; in 9-room 1009 is banned"
+N1=$(NICK=1016 join 1014 9); echo "$N1"
+N2=$(NEWNICK=1016 join 1014 9); echo "$N2"
+N3=$(NICK=1015 join 1014 9); echo "$N3"
+N4=$(NICK=1009 join 1014 9-room); echo "$N4"
+N5=$(NICK=1013 join 1014 9); echo "$N5"
+N6=$(NEWNICK=1013 join 1014 9); echo "$N6"
+check "1014 cannot join the game room with the nickname of banned 1016" has "$N1" 'join=conflict'
+check "1014 cannot change to the nickname of banned 1016" has "$N2" 'nick=conflict'
+check "1014 cannot join the game room with the nickname of muted 1015" has "$N3" 'join=conflict'
+check "1014 cannot join the hyphen room with the nickname of banned 1009" has "$N4" 'join=conflict'
+check "1014 joins and posts with the nickname of 1013, which has no ban" has "$N5" 'post=ok'
+check "1014 changes to the nickname of 1013, which has no ban" has "$N6" 'nick=changed'
 exit $FAILS

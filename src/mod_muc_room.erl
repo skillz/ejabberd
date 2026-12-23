@@ -1098,7 +1098,8 @@ do_process_presence(Nick, #presence{from = From, type = available, lang = Lang} 
 		    case {nick_collision(From, Nick, StateData),
 			  mod_muc:can_use_nick(StateData#state.server_host,
 					       StateData#state.host,
-					       From, Nick),
+					       From, Nick)
+			    andalso nick_allowed(From, Nick, StateData),
 			  {(StateData#state.config)#config.allow_visitor_nickchange,
 			   is_visitor(From, StateData)}} of
 			{_, _, {false, true}} ->
@@ -1961,6 +1962,16 @@ nick_collision(User, Nick, StateData) ->
       jid:remove_resource(jid:tolower(UserOfNick))
 	/= jid:remove_resource(jid:tolower(User))).
 
+%% A ban or mute follows the account id, and clients use the account id as nickname.
+-spec nick_allowed(jid(), binary(), state()) -> boolean().
+nick_allowed(#jid{luser = Nick}, Nick, _StateData) ->
+    true;
+nick_allowed(_JID, Nick, StateData) ->
+    case jid:make(Nick, StateData#state.server_host) of
+	error -> true;
+	NickJID -> not lists:member(get_affiliation(NickJID, StateData), [outcast, muted])
+    end.
+
 -spec add_new_user(jid(), binary(), presence(), state()) -> state();
 		  (jid(), binary(), iq(), state()) -> {error, stanza_error()} |
 						      {ignore, state()} |
@@ -1987,7 +1998,8 @@ add_new_user(From, Nick, Packet, StateData) ->
 	    andalso NConferences < MaxConferences,
 	  Collision,
 	  mod_muc:can_use_nick(StateData#state.server_host,
-			       StateData#state.host, From, Nick),
+			       StateData#state.host, From, Nick)
+	    andalso nick_allowed(From, Nick, StateData),
 	  get_default_role(Affiliation, StateData)}
 	of
       {false, _, _, _} when NUsers >= MaxUsers orelse NUsers >= MaxAdminUsers ->
