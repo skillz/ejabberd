@@ -1096,9 +1096,7 @@ do_process_presence(Nick, #presence{from = From, type = available, lang = Lang} 
 	    case is_nick_change(From, Nick, StateData) of
 		true ->
 		    case {nick_collision(From, Nick, StateData),
-			  mod_muc:can_use_nick(StateData#state.server_host,
-					       StateData#state.host,
-					       From, Nick),
+			  can_use_nick(From, Nick, StateData),
 			  {(StateData#state.config)#config.allow_visitor_nickchange,
 			   is_visitor(From, StateData)}} of
 			{_, _, {false, true}} ->
@@ -1961,6 +1959,16 @@ nick_collision(User, Nick, StateData) ->
       jid:remove_resource(jid:tolower(UserOfNick))
 	/= jid:remove_resource(jid:tolower(User))).
 
+%% A ban or mute follows the account id, and clients use the account id as nickname.
+-spec can_use_nick(jid(), binary(), state()) -> boolean().
+can_use_nick(#jid{luser = LUser} = From, Nick, StateData) ->
+    mod_muc:can_use_nick(StateData#state.server_host, StateData#state.host, From, Nick)
+	andalso (Nick == LUser orelse
+		 case jid:make(Nick, StateData#state.server_host) of
+		     error -> true;
+		     NickJID -> not lists:member(get_affiliation(NickJID, StateData), [outcast, muted])
+		 end).
+
 -spec add_new_user(jid(), binary(), presence(), state()) -> state();
 		  (jid(), binary(), iq(), state()) -> {error, stanza_error()} |
 						      {ignore, state()} |
@@ -1986,8 +1994,7 @@ add_new_user(From, Nick, Packet, StateData) ->
 	       orelse NUsers < MaxUsers)
 	    andalso NConferences < MaxConferences,
 	  Collision,
-	  mod_muc:can_use_nick(StateData#state.server_host,
-			       StateData#state.host, From, Nick),
+	  can_use_nick(From, Nick, StateData),
 	  get_default_role(Affiliation, StateData)}
 	of
       {false, _, _, _} when NUsers >= MaxUsers orelse NUsers >= MaxAdminUsers ->
@@ -4178,9 +4185,7 @@ process_iq_mucsub(From,
 	#subscriber{nick = Nick1} when Nick1 /= Nick ->
 	    Nodes = get_subscription_nodes(Packet),
 	    case {nick_collision(From, Nick, StateData),
-		  mod_muc:can_use_nick(StateData#state.server_host,
-				       StateData#state.host,
-				       From, Nick)} of
+		  can_use_nick(From, Nick, StateData)} of
 		{true, _} ->
 		    ErrText = <<"That nickname is already in use by another occupant">>,
 		    {error, xmpp:err_conflict(ErrText, Lang)};
